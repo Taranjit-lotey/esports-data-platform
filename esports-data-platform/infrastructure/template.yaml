@@ -1,0 +1,233 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Esports Data Platform - Serverless Infrastructure
+
+# ============================================
+# PARAMETERS
+# ============================================
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment
+
+  ProjectName:
+    Type: String
+    Default: esports-data-platform
+    Description: Project name for resource naming
+
+# ============================================
+# GLOBALS
+# ============================================
+Globals:
+  Function:
+    Timeout: 300
+    MemorySize: 256
+    Runtime: python3.11
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref Environment
+        RAW_BUCKET: !Ref RawBucket
+        PROCESSED_BUCKET: !Ref ProcessedBucket
+
+# ============================================
+# RESOURCES
+# ============================================
+Resources:
+
+  # ----------------------------------------
+  # S3 BUCKETS
+  # ----------------------------------------
+  RawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-raw-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 90
+          - Id: ExpireLandingData
+            Status: Enabled
+            Prefix: landing/
+            ExpirationInDays: 365
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ProcessedBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-processed-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # ----------------------------------------
+  # SNS TOPIC (Alerts)
+  # ----------------------------------------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${ProjectName}-${Environment}-alerts'
+      DisplayName: Esports Platform Alerts
+
+  # ----------------------------------------
+  # LAMBDA FUNCTIONS
+  # ----------------------------------------
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-ingest'
+      CodeUri: ../lambdas/ingest_matches/
+      Handler: lambda_function.lambda_handler
+      Description: Ingest pro matches from OpenDota API
+      Timeout: 600
+      MemorySize: 512
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref RawBucket
+        - CloudWatchLogsFullAccess
+
+  TransformFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-transform'
+      CodeUri: ../lambdas/transform_matches/
+      Handler: lambda_function.lambda_handler
+      Description: Validate and transform match data
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref RawBucket
+        - S3CrudPolicy:
+            BucketName: !Ref ProcessedBucket
+        - CloudWatchLogsFullAccess
+
+  DataQualityFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub '${ProjectName}-${Environment}-data-quality'
+      CodeUri: ../lambdas/data_quality/
+      Handler: lambda_function.lambda_handler
+      Description: Run data quality checks
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref AlertTopic
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ProcessedBucket
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+        - CloudWatchPutMetricPolicy: {}
+        - CloudWatchLogsFullAccess
+
+  # ----------------------------------------
+  # STEP FUNCTIONS STATE MACHINE
+  # ----------------------------------------
+  ETLStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-pipeline'
+      DefinitionUri: ../step_functions/pipeline_definition.json
+      DefinitionSubstitutions:
+        IngestLambdaArn: !GetAtt IngestFunction.Arn
+        TransformLambdaArn: !GetAtt TransformFunction.Arn
+        DataQualityLambdaArn: !GetAtt DataQualityFunction.Arn
+        SNSTopicArn: !Ref AlertTopic
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref IngestFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref TransformFunction
+        - LambdaInvokePolicy:
+            FunctionName: !Ref DataQualityFunction
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt AlertTopic.TopicName
+
+  # ----------------------------------------
+  # EVENTBRIDGE SCHEDULE
+  # ----------------------------------------
+  PipelineSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub '${ProjectName}-${Environment}-schedule'
+      Description: Trigger ETL pipeline every 6 hours
+      ScheduleExpression: 'rate(6 hours)'
+      State: ENABLED
+      Targets:
+        - Id: StateMachineTarget
+          Arn: !Ref ETLStateMachine
+          RoleArn: !GetAtt EventBridgeRole.Arn
+
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeStateMachine
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref ETLStateMachine
+
+# ============================================
+# OUTPUTS
+# ============================================
+Outputs:
+  RawBucketName:
+    Description: Name of the raw data bucket
+    Value: !Ref RawBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-RawBucket'
+
+  ProcessedBucketName:
+    Description: Name of the processed data bucket
+    Value: !Ref ProcessedBucket
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-ProcessedBucket'
+
+  StateMachineArn:
+    Description: ARN of the Step Functions state machine
+    Value: !Ref ETLStateMachine
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-StateMachine'
+
+  AlertTopicArn:
+    Description: ARN of the SNS alert topic
+    Value: !Ref AlertTopic
+    Export:
+      Name: !Sub '${ProjectName}-${Environment}-AlertTopic'
+
+  IngestFunctionArn:
+    Description: ARN of the Ingest Lambda function
+    Value: !GetAtt IngestFunction.Arn
+
+  TransformFunctionArn:
+    Description: ARN of the Transform Lambda function
+    Value: !GetAtt TransformFunction.Arn
+
+  DataQualityFunctionArn:
+    Description: ARN of the Data Quality Lambda function
+    Value: !GetAtt DataQualityFunction.Arn

@@ -1,0 +1,150 @@
+{
+  "Comment": "Esports Data Platform - ETL Pipeline Orchestration",
+  "StartAt": "IngestMatches",
+  "States": {
+    "IngestMatches": {
+      "Type": "Task",
+      "Resource": "${IngestLambdaArn}",
+      "ResultPath": "$.ingest_result",
+      "Next": "CheckIngestResult",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.TooManyRequestsException",
+            "Lambda.Unknown"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "CheckIngestResult": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.ingest_result.body",
+          "StringMatches": "*\"count\": 0*",
+          "Next": "NoNewData"
+        },
+        {
+          "Variable": "$.ingest_result.body",
+          "StringMatches": "*\"s3_key\": null*",
+          "Next": "NoNewData"
+        }
+      ],
+      "Default": "ParseIngestResult"
+    },
+
+    "NoNewData": {
+      "Type": "Pass",
+      "Result": {
+        "message": "No new matches to process",
+        "status": "skipped"
+      },
+      "End": true
+    },
+
+    "ParseIngestResult": {
+      "Type": "Pass",
+      "Parameters": {
+        "s3_key.$": "States.StringToJson($.ingest_result.body).s3_key"
+      },
+      "ResultPath": "$.parsed",
+      "Next": "TransformData"
+    },
+
+    "TransformData": {
+      "Type": "Task",
+      "Resource": "${TransformLambdaArn}",
+      "InputPath": "$.parsed",
+      "ResultPath": "$.transform_result",
+      "Next": "DataQualityCheck",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 10,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "DataQualityCheck": {
+      "Type": "Task",
+      "Resource": "${DataQualityLambdaArn}",
+      "InputPath": "$.transform_result",
+      "ResultPath": "$.quality_result",
+      "Next": "CheckQualityResult",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "CheckQualityResult": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.quality_result.passed",
+          "BooleanEquals": false,
+          "Next": "NotifyQualityIssue"
+        }
+      ],
+      "Default": "PipelineSuccess"
+    },
+
+    "NotifyQualityIssue": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${SNSTopicArn}",
+        "Subject": "⚠️ Data Quality Below Threshold",
+        "Message.$": "States.Format('Quality score: {}%. Pipeline continuing but review required.', $.quality_result.quality_score)"
+      },
+      "ResultPath": "$.notification",
+      "Next": "PipelineSuccess"
+    },
+
+    "PipelineSuccess": {
+      "Type": "Pass",
+      "Parameters": {
+        "status": "success",
+        "processed_count.$": "$.transform_result.processed_count",
+        "quality_score.$": "$.quality_result.quality_score",
+        "silver_key.$": "$.transform_result.silver_key"
+      },
+      "End": true
+    },
+
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${SNSTopicArn}",
+        "Subject": "❌ Esports Pipeline FAILED",
+        "Message.$": "States.Format('Pipeline failed with error: {}', $.error)"
+      },
+      "End": true
+    }
+  }
+}
